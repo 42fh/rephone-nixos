@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 5 ]; then
+    echo "Usage: $0 IMAGE.GZ BOARD.DTB STATIC-AARCH64-BUSYBOX ROOT-UUID OUTPUT-DIR" >&2
+    exit 2
+fi
+kernel=$(realpath "$1")
+dtb=$(realpath "$2")
+busybox=$(realpath "$3")
+uuid=$4
+output=$(realpath -m "$5")
+script_path=$(realpath "$0")
+script_dir=${script_path%/*}
+for input in "${kernel}" "${dtb}" "${busybox}"; do
+    test -s "${input}"
+done
+printf '%s\n' "${uuid}" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+tmp=$(mktemp -d)
+trap 'rm -rf "${tmp}"' EXIT
+mkdir -p "${tmp}/root/bin" "${tmp}/root/dev" "${tmp}/root/proc" "${tmp}/root/sys" "${tmp}/root/run" "${tmp}/root/mnt"
+install -m 0755 "${busybox}" "${tmp}/root/bin/busybox"
+sed "s/@ROOT_UUID@/${uuid}/" "${script_dir}/init" > "${tmp}/root/init"
+chmod 0755 "${tmp}/root/init"
+(
+    cd "${tmp}/root"
+    find . -exec touch -h -d @1 {} +
+    find . -print0 | LC_ALL=C sort -z | cpio -o -0 -H newc --owner 0:0 --reproducible --quiet > "${tmp}/initramfs.cpio"
+)
+gzip -n -9 < "${tmp}/initramfs.cpio" > "${tmp}/initramfs.cpio.gz"
+mkbootimg --header_version 2 --kernel "${kernel}" --ramdisk "${tmp}/initramfs.cpio.gz" --dtb "${dtb}" \
+    --pagesize 2048 --base 0 --kernel_offset 0x40080000 --ramdisk_offset 0x47c80000 \
+    --second_offset 0 --tags_offset 0x4bc80000 --dtb_offset 0x4bc80000 \
+    --cmdline 'earlycon=mtk8250,mmio32,0x11002000 console=ttyS0,921600n8 loglevel=7 panic=10' \
+    --output "${tmp}/boot.img"
+avbtool add_hash_footer --image "${tmp}/boot.img" --partition_name boot --partition_size 33554432 \
+    --algorithm NONE --salt 0000000000000000000000000000000000000000000000000000000000000000
+avbtool verify_image --image "${tmp}/boot.img"
+mkdir -p "${output}"
+install -m 0644 "${tmp}/boot.img" "${output}/boot.img"
+(cd "${output}" && sha256sum boot.img > sha256sums)

@@ -1,0 +1,47 @@
+#!/bin/busybox sh
+set -eu
+export PATH=/bin
+
+fail() {
+    echo "Rephone initramfs: $*" >&2
+    busybox sleep 10
+    busybox reboot -f
+    exit 1
+}
+
+busybox mount -t devtmpfs devtmpfs /dev
+busybox mount -t proc proc /proc
+busybox mount -t sysfs sysfs /sys
+busybox mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
+busybox mkdir -p /run/systemd/system.conf.d
+printf '[Manager]\nRuntimeWatchdogSec=10s\n' > /run/systemd/system.conf.d/90-rephone-watchdog.conf
+busybox ln -s /proc/self/fd /dev/fd
+
+expected_uuid=@ROOT_UUID@
+partition=
+for _attempt in $(busybox seq 1 30); do
+    for entry in /sys/class/block/mmcblk*p*/uevent; do
+        if [ -r "${entry}" ] && busybox grep -qx 'PARTNAME=userdata' "${entry}"; then
+            device="${entry%/uevent}"
+            device="/dev/${device##*/}"
+            if busybox blkid "${device}" | busybox grep -Fq "UUID=\"${expected_uuid}\""; then
+                partition=${device}
+                break 2
+            fi
+        fi
+    done
+    busybox sleep 1
+done
+[ -n "${partition}" ] || fail "expected ext4 userdata UUID missing"
+busybox mount -t ext4 -o rw "${partition}" /mnt || fail "could not mount userdata"
+read -r system < /mnt/nix-system.minimal || fail "missing minimal system selector"
+case "${system}" in
+    /nix/store/*-nixos-system-rephone-nixos-*) ;;
+    *) fail "invalid NixOS system path" ;;
+esac
+[ -x "/mnt${system}/init" ] || fail "NixOS init missing"
+busybox mkdir -p /mnt/run
+for mount in dev proc sys run; do
+    busybox mount --move "/${mount}" "/mnt/${mount}"
+done
+exec busybox switch_root /mnt "${system}/init"
