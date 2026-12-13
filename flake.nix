@@ -25,7 +25,12 @@
       experimental = { imports = [ ./modules/minimal.nix ./modules/experimental.nix ]; };
     };
     nixosConfigurations = { inherit minimal experimental; };
-    packages.aarch64-linux = {
+    packages.aarch64-linux = (import ./packages/camera {
+      pkgs = nixpkgs.legacyPackages.aarch64-linux;
+    }) // (import ./packages/telephony {
+      inherit nixpkgs;
+      system = "aarch64-linux";
+    }) // {
       fm-radio = import ./modules/fm/app.nix { pkgs = nixpkgs.legacyPackages.aarch64-linux; };
       minimal = minimal.config.system.build.toplevel;
       experimental = experimental.config.system.build.toplevel;

@@ -1,0 +1,17 @@
+--- a/src/chatty-manager.c
++++ b/src/chatty-manager.c
+@@ -376,14 +376,6 @@
+ 
+   chatty_mm_account_load_async (self->mm_account, NULL, NULL);
+ 
+-  /* Matrix Setup */
+-  self->matrix = chatty_matrix_new (self->disable_auto_login);
+-  manager_add_to_flat_model (self->accounts,
+-                             chatty_matrix_get_account_list (self->matrix));
+-  manager_add_to_flat_model (self->chat_list,
+-                             chatty_matrix_get_chat_list (self->matrix));
+-  chatty_matrix_load (self->matrix);
+-
+   accounts = g_list_store_new (CHATTY_TYPE_ACCOUNT);
+   g_list_store_append (accounts, self->mm_account);
+   manager_add_to_flat_model (self->accounts, G_LIST_MODEL (accounts));

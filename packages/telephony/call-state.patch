@@ -1,0 +1,46 @@
+--- a/src/cui-call-display.c
++++ b/src/cui-call-display.c
+@@ -62,2 +62,4 @@
+   GtkToggleButton        *mute;
++  GDBusProxy             *audio_proxy;
++  gboolean                syncing_audio;
+   GtkButton              *hang_up;
+@@ -131,2 +133,4 @@
+ 
++#include "call-state.h"
++
+ static void
+@@ -137,6 +141,11 @@
+ 
++  if (self->syncing_audio)
++    return;
++
+   want_mute = gtk_toggle_button_get_active (togglebutton);
+ G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+   call_audio_mute_mic_async (want_mute, on_libcallaudio_async_finished, NULL);
+ G_GNUC_END_IGNORE_DEPRECATIONS
++  if (self->audio_proxy)
++    audio_button_sync (self, togglebutton);
+ }
+@@ -150,6 +159,11 @@
+ 
++  if (self->syncing_audio)
++    return;
++
+   want_speaker = gtk_toggle_button_get_active (togglebutton);
+ G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+   call_audio_enable_speaker_async (want_speaker, on_libcallaudio_async_finished, NULL);
+ G_GNUC_END_IGNORE_DEPRECATIONS
++  if (self->audio_proxy)
++    audio_button_sync (self, togglebutton);
+ }
+@@ -464,2 +478,4 @@
+   CuiCallDisplay *self = CUI_CALL_DISPLAY (object);
++
++  g_clear_object (&self->audio_proxy);
+ 
+@@ -553,2 +569,4 @@
+     gtk_widget_set_sensitive (GTK_WIDGET (self->mute), FALSE);
++  } else {
++    audio_state_init (self);
+   }

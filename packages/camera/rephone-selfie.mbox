@@ -1,0 +1,201 @@
+From 7aa0fe13bc5ad879e3af3811d5603f48d12cc186 Mon Sep 17 00:00:00 2001
+From: 42fh <telefax-coeval-2m@icloud.com>
+Date: Wed, 2 Dec 2026 19:30:02 +0100
+Subject: [PATCH] aperture: split Rephone selfie preview and still capture
+
+---
+ aperture/src/viewfinder.rs | 156 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 150 insertions(+), 6 deletions(-)
+
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 7209cb5..6802a5b 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -602,6 +602,12 @@ impl Viewfinder {
+             return Err(crate::CaptureError::RecordingInProgress);
+         }
+ 
++        if let Some(camera) = self.camera()
++            && let Some((_, still_caps)) = Self::selfie_modes(&camera)
++        {
++            return self.take_selfie_still(&camera, &still_caps, location.as_ref());
++        }
++
+         // Set after we cannot fail anymore.
+         imp.is_taking_picture.set(true);
+ 
+@@ -878,12 +884,11 @@ impl Viewfinder {
+     }
+ 
+     fn set_tags(&self) {
+-        let imp = self.imp();
++        self.set_tags_on(self.imp().camerabin());
++    }
+ 
+-        let tagsetter = imp
+-            .camerabin()
+-            .dynamic_cast_ref::<gst::TagSetter>()
+-            .unwrap();
++    fn set_tags_on(&self, camerabin: &gst::Element) {
++        let tagsetter = camerabin.dynamic_cast_ref::<gst::TagSetter>().unwrap();
+         tagsetter.add_tag::<gst::tags::ApplicationName>(
+             crate::APP_ID.get().unwrap(),
+             gst::TagMergeMode::Replace,
+@@ -1198,6 +1203,143 @@ impl Viewfinder {
+         Ok(wrappercamerabinsrc)
+     }
+ 
++    fn selfie_modes(camera: &crate::Camera) -> Option<(gst::Caps, gst::Caps)> {
++        if camera.nick().as_deref() != Some("ov16a1q") {
++            return None;
++        }
++        let offered = camera.caps()?;
++        let size_caps = |width: i32, height: i32| {
++            let size = gst::Caps::builder("video/x-raw")
++                .field("width", width)
++                .field("height", height)
++                .build();
++            let bgrx = gst::Caps::builder("video/x-raw")
++                .field("format", "BGRx")
++                .build();
++            let candidates = size.intersect(&offered);
++            let preferred = candidates.intersect(&bgrx);
++            if preferred.is_empty() { candidates } else { preferred }
++        };
++        let preview = size_caps(640, 480);
++        let still = size_caps(2324, 1748);
++        if preview.is_empty() || still.is_empty() {
++            return None;
++        }
++        Some((preview, still))
++    }
++
++    fn selfie_still_bin(
++        &self,
++        camera: &crate::Camera,
++        caps: &gst::Caps,
++        location: &Path,
++    ) -> Result<gst::Element, glib::BoolError> {
++        let device = camera.create_element()?;
++        let filter = gst::ElementFactory::make("capsfilter")
++            .property("caps", caps)
++            .build()?;
++        let source = gst::Bin::new();
++        source.add_many([&device, &filter])?;
++        device.link(&filter)?;
++        let pad = gst::GhostPad::with_target(&filter.static_pad("src").unwrap())?;
++        pad.set_active(true)?;
++        source.add_pad(&pad)?;
++        let wrapper = gst::ElementFactory::make("wrappercamerabinsrc")
++            .property("video-source", &source)
++            .build()?;
++        let sink = gst::ElementFactory::make("fakesink")
++            .property("sync", false)
++            .build()?;
++        let convert = gst::ElementFactory::make("videoconvert").build()?;
++        let still = gst::ElementFactory::make("camerabin")
++            .property("camera-source", &wrapper)
++            .property("viewfinder-sink", &sink)
++            .property("image-filter", &convert)
++            .property("location", location.display().to_string())
++            .build()?;
++        Ok(still)
++    }
++
++    fn take_selfie_still(
++        &self,
++        camera: &crate::Camera,
++        caps: &gst::Caps,
++        location: &Path,
++    ) -> Result<(), crate::CaptureError> {
++        let imp = self.imp();
++        let still = self.selfie_still_bin(camera, caps, location).map_err(|err| {
++            log::error!("Could not configure selfie still: {err}");
++            crate::CaptureError::NotReady
++        })?;
++        self.set_tags_on(&still);
++
++        // Both pipelines share a single camera source. Stop preview before
++        // opening the still pipeline, then restart it after releasing capture.
++        imp.camerabin().set_state(gst::State::Null).map_err(|err| {
++            log::error!("Could not release selfie preview: {err}");
++            crate::CaptureError::NotReady
++        })?;
++        imp.is_taking_picture.set(true);
++        let file = gio::File::for_path(location);
++        let (sender, receiver) = futures_channel::oneshot::channel();
++        std::thread::spawn(move || {
++            let result = Self::capture_selfie_still(&still);
++            let _ = still.set_state(gst::State::Null);
++            let _ = sender.send(result);
++        });
++        glib::spawn_future_local(glib::clone!(
++            #[weak(rename_to = viewfinder)]
++            self,
++            async move {
++                let result = receiver.await.unwrap_or_else(|_| Err("Still capture worker exited".into()));
++                if !viewfinder.imp().is_taking_picture.replace(false) {
++                    return;
++                }
++                if viewfinder.is_mapped() {
++                    viewfinder.set_camerabin_state(gst::State::Playing);
++                }
++                match result {
++                    Ok(()) => viewfinder.emit_picture_done(Some(&file)),
++                    Err(err) => {
++                        log::error!("Could not take full-resolution selfie: {err}");
++                        viewfinder.emit_picture_done(None);
++                    }
++                }
++            }
++        ));
++        Ok(())
++    }
++
++    fn capture_selfie_still(still: &gst::Element) -> Result<(), String> {
++        still.set_state(gst::State::Playing).map_err(|err| err.to_string())?;
++        let (_, current, _) = still.state(gst::ClockTime::from_seconds(8));
++        if current != gst::State::Playing {
++            return Err("Still camera did not reach PLAYING".into());
++        }
++
++        still.emit_by_name::<()>("start-capture", &[]);
++        let bus = still.bus().ok_or("Still camera has no message bus")?;
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
++        while std::time::Instant::now() < deadline {
++            let Some(message) = bus.timed_pop_filtered(
++                gst::ClockTime::SECOND,
++                &[gst::MessageType::Error, gst::MessageType::Element],
++            ) else {
++                continue;
++            };
++            match message.view() {
++                gst::MessageView::Error(err) => return Err(err.error().to_string()),
++                gst::MessageView::Element(msg)
++                    if msg.structure().is_some_and(|s| s.has_name("image-done")) =>
++                {
++                    return Ok(());
++                }
++                _ => (),
++            }
++        }
++        Err("Still camera did not report image-done".into())
++    }
++
+     fn setup_camera_element(&self, camera: &crate::Camera) -> Result<(), glib::BoolError> {
+         let imp = self.imp();
+ 
+@@ -1213,7 +1355,9 @@ impl Viewfinder {
+         }
+ 
+         if let Some(capsfilter) = imp.capsfilter.get() {
+-            let caps = camera.best_caps();
++            let caps = Self::selfie_modes(camera)
++                .map(|(preview, _)| preview)
++                .unwrap_or_else(|| camera.best_caps());
+             capsfilter.set_property("caps", &caps);
+         }
+ 
+-- 
+2.54.1
+

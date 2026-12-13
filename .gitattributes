@@ -1,0 +1,2 @@
+packages/camera/*.mbox -whitespace
+packages/telephony/*.patch -whitespace

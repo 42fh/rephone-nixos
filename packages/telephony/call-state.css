@@ -1,0 +1,20 @@
+
+cui-call-display button#rephone-mic,
+cui-call-display button#rephone-speaker {
+  padding: 2px;
+}
+cui-call-display button#rephone-mic label,
+cui-call-display button#rephone-speaker label {
+  font-size: 11px;
+  font-weight: bold;
+}
+cui-call-display button#rephone-mic:checked {
+  background-image: none;
+  background-color: #b51a36;
+  color: white;
+}
+cui-call-display button#rephone-speaker:checked {
+  background-image: none;
+  background-color: #1755ae;
+  color: white;
+}

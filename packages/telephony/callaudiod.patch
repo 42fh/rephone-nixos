@@ -1,0 +1,179 @@
+--- a/src/cad-pulse.c
++++ b/src/cad-pulse.c
+@@ -42,6 +42,7 @@
+     int source_id;
+ 
+     gboolean has_voice_profile;
++    gboolean rephone;
+     gchar *speaker_port;
+     gchar *earpiece_port;
+ 
+@@ -155,7 +156,7 @@
+         return;
+     if (info->monitor_of_sink != PA_INVALID_INDEX)
+         return;
+-    if (info->card != self->card_id || self->source_id != -1)
++    if (self->card_id < 0 || info->card != self->card_id || self->source_id != -1)
+         return;
+ 
+     self->source_id = info->index;
+@@ -194,9 +195,6 @@
+     if (self->source_id < 0 || self->source_id != info->index)
+         return;
+ 
+-    op = pa_context_set_default_source(ctx, info->name, NULL, NULL);
+-    if (op)
+-        pa_operation_unref(op);
+ 
+     if (self->mic_state == CALL_AUDIO_MIC_UNKNOWN) {
+         if (info->mute)
+@@ -303,7 +301,7 @@
+     prop = pa_proplist_gets(info->proplist, PA_PROP_DEVICE_CLASS);
+     if (prop && g_strcmp0(prop, SINK_CLASS) != 0)
+         return;
+-    if (info->card != self->card_id || self->sink_id != -1)
++    if (self->card_id < 0 || info->card != self->card_id || self->sink_id != -1)
+         return;
+ 
+     self->sink_id = info->index;
+@@ -372,16 +370,13 @@
+     if (self->sink_id < 0 || self->sink_id != info->index)
+         return;
+ 
+-    op = pa_context_set_default_sink(ctx, info->name, NULL, NULL);
+-    if (op)
+-        pa_operation_unref(op);
+ 
+     if (self->speaker_state == CALL_AUDIO_SPEAKER_UNKNOWN) {
+         self->speaker_state = CALL_AUDIO_SPEAKER_OFF;
+ 
+         switch (self->audio_mode) {
+         case CALL_AUDIO_MODE_CALL:
+-            if (g_strcmp0(info->active_port->name, self->speaker_port) == 0) {
++            if (g_strcmp0((info->active_port ? info->active_port->name : NULL), self->speaker_port) == 0) {
+                 self->speaker_state = CALL_AUDIO_SPEAKER_ON;
+                 g_object_set(self->manager, "speaker-state", self->speaker_state, NULL);
+                 /*
+@@ -404,7 +399,7 @@
+              * Note: this code path is only used when the card doesn't have a
+              * voice profile, otherwise things are easier to deal with.
+              */
+-            if (g_strcmp0(info->active_port->name, self->earpiece_port) == 0) {
++            if (g_strcmp0((info->active_port ? info->active_port->name : NULL), self->earpiece_port) == 0) {
+                 self->audio_mode = CALL_AUDIO_MODE_CALL;
+                 g_object_set(self->manager, "audio-mode", self->audio_mode, NULL);
+                 /*
+@@ -453,7 +448,7 @@
+ 
+     if (eol != 0) {
+         if (self->card_id < 0) {
+-            g_critical("No suitable card found, stopping here...");
++            g_debug("Waiting for the audio card");
+         }
+         return;
+     }
+@@ -497,6 +492,7 @@
+     }
+ 
+     self->card_id = info->index;
++    self->rephone = g_strcmp0(info->name, "alsa_card.platform-sound-headphones") == 0;
+ 
+     g_debug("CARD: idx=%u name='%s'", info->index, info->name);
+ 
+@@ -549,7 +545,8 @@
+ 
+     g_debug("MODULE: idx=%u name='%s'", info->index, info->name);
+ 
+-    if (g_strcmp0(info->name, "module-switch-on-port-available") == 0) {
++    if (((CadPulse *)data)->has_voice_profile &&
++        g_strcmp0(info->name, "module-switch-on-port-available") == 0) {
+         g_debug("MODULE: unloading '%s'", info->name);
+         op = pa_context_unload_module(ctx, info->index, NULL, NULL);
+         if (op)
+@@ -792,6 +789,12 @@
+ 
+                 switch (operation->op->type) {
+                 case CAD_OPERATION_SELECT_MODE:
++                    if (operation->pulse->rephone && new_value == CALL_AUDIO_MODE_DEFAULT &&
++                        operation->pulse->speaker_state != CALL_AUDIO_SPEAKER_OFF) {
++                        operation->pulse->speaker_state = CALL_AUDIO_SPEAKER_OFF;
++                        g_object_set(operation->pulse->manager, "speaker-state",
++                                     CALL_AUDIO_SPEAKER_OFF, NULL);
++                    }
+                     if (operation->pulse->audio_mode != new_value) {
+                         operation->pulse->audio_mode = new_value;
+                         g_object_set(operation->pulse->manager, "audio-mode", new_value, NULL);
+@@ -844,6 +847,34 @@
+     if (info->index != operation->pulse->card_id)
+         return;
+ 
++    if (operation->pulse->rephone) {
++        gboolean selecting = operation->op->type == CAD_OPERATION_SELECT_MODE;
++        gboolean speaker = selecting ? operation->value == CALL_AUDIO_MODE_DEFAULT
++                                     : operation->value;
++        const char *target = speaker ? "HiFi (Mic, Speaker)" : "HiFi (Earpiece, Mic)";
++        gboolean available = FALSE;
++        for (guint i = 0; i < info->n_profiles; i++) {
++            profile = info->profiles2[i];
++            if (!profile->available)
++                continue;
++            if (g_str_equal(profile->name, target))
++                available = TRUE;
++            if ((selecting || !speaker) && g_str_equal(profile->name, "HiFi (Headphones, Mic)")) {
++                target = profile->name;
++                available = TRUE;
++                break;
++            }
++        }
++        if (available)
++            op = pa_context_set_card_profile_by_index(ctx, info->index, target,
++                                                       operation_complete_cb, operation);
++        if (op)
++            pa_operation_unref(op);
++        else
++            operation_complete_cb(ctx, 0, operation);
++        return;
++    }
++
+     profile = info->active_profile2;
+ 
+     if (g_str_has_prefix(profile->name, SND_USE_CASE_VERB_VOICECALL) && operation->value == 0) {
+@@ -927,9 +958,9 @@
+             target_port = get_available_sink_port(info, operation->pulse->speaker_port);
+     }
+ 
+-    g_debug("active port is '%s', target port is '%s'", info->active_port->name, target_port);
++    g_debug("active port is '%s', target port is '%s'", (info->active_port ? info->active_port->name : NULL), target_port);
+ 
+-    if (target_port && g_strcmp0(info->active_port->name, target_port) != 0) {
++    if (target_port && g_strcmp0((info->active_port ? info->active_port->name : NULL), target_port) != 0) {
+         g_debug("switching to target port '%s'", target_port);
+         op = pa_context_set_sink_port_by_index(ctx, operation->pulse->sink_id,
+                                                target_port,
+@@ -990,7 +1021,7 @@
+         }
+     }
+ 
+-    if (operation->pulse->has_voice_profile) {
++    if (operation->pulse->rephone || operation->pulse->has_voice_profile) {
+       /*
+        * The pinephone f.e. has a voice profile
+        */
+@@ -1050,9 +1081,14 @@
+     operation->op = cad_op;
+     operation->value = (guint)enable;
+ 
+-    op = pa_context_get_sink_info_by_index(operation->pulse->ctx,
+-                                           operation->pulse->sink_id,
+-                                           set_output_port, operation);
++    if (operation->pulse->rephone)
++        op = pa_context_get_card_info_by_index(operation->pulse->ctx,
++                                               operation->pulse->card_id,
++                                               set_card_profile, operation);
++    else
++        op = pa_context_get_sink_info_by_index(operation->pulse->ctx,
++                                               operation->pulse->sink_id,
++                                               set_output_port, operation);
+     if (op)
+         pa_operation_unref(op);
+ 

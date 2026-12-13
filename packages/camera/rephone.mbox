@@ -1,0 +1,624 @@
+From 3feef99d5492fa1c0ce0679e1573960e32ce1e8a Mon Sep 17 00:00:00 2001
+From: 42fh <telefax-coeval-2m@icloud.com>
+Date: Tue, 17 Nov 2026 23:01:58 +0100
+Subject: [PATCH 1/8] libcamera: enable MT6768 CAMSV software ISP and OV16A1Q
+ gain mapping
+
+Use the raw Bayer media graph through the simple pipeline software ISP.
+The sensor register model is linear with unity at 0x100. Hardware
+qualification and sensor-specific color calibration are pending.
+---
+ src/ipa/libipa/camera_sensor_helper.cpp  | 11 +++++++++++
+ src/libcamera/pipeline/simple/simple.cpp |  1 +
+ 2 files changed, 12 insertions(+)
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 359040e..f8cb307 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -748,6 +748,17 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("mira220", CameraSensorHelperMira220)
+ 
++class CameraSensorHelperOv16a1q : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperOv16a1q()
++	{
++		/* Published vendor gain: register 0x100 represents unity. */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 256 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("ov16a1q", CameraSensorHelperOv16a1q)
++
+ class CameraSensorHelperOv2685 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 35e0664..09eec90 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -262,6 +262,7 @@ static const SimplePipelineInfo supportedDevices[] = {
+ 	{ "intel-ipu6", {}, true },
+ 	{ "intel-ipu7", {}, true },
+ 	{ "j721e-csi2rx", {}, true },
++	{ "mt6768-camsv", {}, true },
+ 	{ "mtk-seninf", { { "mtk-mdp", 3 } }, false },
+ 	{ "mxc-isi", {}, false },
+ 	{ "qcom-camss", {}, true },
+-- 
+2.54.1
+
+
+From e051a23a195a3ce875819e6dfd6fe4582b02bcee Mon Sep 17 00:00:00 2001
+From: 42fh <telefax-coeval-2m@icloud.com>
+Date: Wed, 2 Dec 2026 09:34:07 +0100
+Subject: [PATCH 2/8] libcamera: simple: cancel pending frame requests on stop
+
+Requests can leave the conversion queue before ISP metadata arrives.
+When stopping, cancel the pending frame requests after the converter
+and capture device return their buffers. This also covers requests
+still on the conversion queue and preserves completion order.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 20 ++++++++++++--------
+ 1 file changed, 12 insertions(+), 8 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 09eec90..5b68ff6 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -206,7 +206,7 @@ class SimpleFrames
+ public:
+ 	void create(Request *request, bool metadataRequested);
+ 	void destroy(uint32_t frame);
+-	void clear();
++	void cancel(PipelineHandler *pipe);
+ 
+ 	SimpleFrameInfo *find(uint32_t frame);
+ 
+@@ -226,9 +226,12 @@ void SimpleFrames::destroy(uint32_t frame)
+ 	frameInfo_.erase(frame);
+ }
+ 
+-void SimpleFrames::clear()
++void SimpleFrames::cancel(PipelineHandler *pipe)
+ {
+-	frameInfo_.clear();
++	while (!frameInfo_.empty()) {
++		auto frame = frameInfo_.extract(frameInfo_.begin());
++		pipe->cancelRequest(frame.mapped().request);
++	}
+ }
+ 
+ SimpleFrameInfo *SimpleFrames::find(uint32_t frame)
+@@ -981,10 +984,12 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 
+ void SimpleCameraData::clearIncompleteRequests()
+ {
+-	while (!conversionQueue_.empty()) {
+-		pipe()->cancelRequest(conversionQueue_.front().request);
+-		conversionQueue_.pop();
+-	}
++	conversionQueue_ = {};
++	/*
++	 * Requests may already have left the conversion queue while still
++	 * waiting for software ISP metadata. Cancel all remaining frames.
++	 */
++	frameInfo_.cancel(pipe());
+ }
+ 
+ void SimpleCameraData::tryCompleteRequest(Request *request)
+@@ -1775,7 +1780,6 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 
+ 	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
+ 
+-	data->frameInfo_.clear();
+ 	data->clearIncompleteRequests();
+ 	data->conversionBuffers_.clear();
+ 
+-- 
+2.54.1
+
+
+From 1e53fff35860b663d6ed6c64a9704cb090f873c2 Mon Sep 17 00:00:00 2001
+From: 42fh <telefax-coeval-2m@icloud.com>
+Date: Wed, 2 Dec 2026 12:08:57 +0100
+Subject: [PATCH 3/8] libcamera: softisp: preserve 8-bit Bayer field of view
+ when downscaling
+
+Sample complete Bayer cells across the largest sensor window that
+fits the requested output aspect ratio. Keep the existing debayer border
+and pixel phase. This prevents a smaller viewfinder stream from using
+only a center window of that exact pixel size.
+---
+ src/libcamera/software_isp/debayer_cpu.cpp | 59 ++++++++++++++++++++--
+ src/libcamera/software_isp/debayer_cpu.h   |  5 ++
+ 2 files changed, 61 insertions(+), 3 deletions(-)
+
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 91867ba..c3156c3 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -683,9 +683,45 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 	 */
+ 	params_.gamma = 1.0;
+ 
+-	window_.x = ((inputCfg.size.width - outputCfg.size.width) / 2) &
++	Size workingSize = inputCfg.size;
++	scaledColumns_.clear();
++	scaledRows_.clear();
++	scaledBayer_.clear();
++	sourceStride_ = inputCfg.stride;
++	/* Scale 8-bit Bayer in complete CFA cells before demosaicing. */
++	if (inputConfig_.bpp == 8 && inputConfig_.patternSize == Size(2, 2)) {
++		const unsigned int outWidth = outputCfg.size.width;
++		const unsigned int outHeight = outputCfg.size.height;
++		const unsigned int inWidth = inputCfg.size.width;
++		const unsigned int inHeight = inputCfg.size.height;
++		const unsigned int cropWidth = std::min(inWidth,
++			static_cast<unsigned int>(uint64_t(inHeight) * outWidth / outHeight)) & ~1U;
++		const unsigned int cropHeight = std::min(inHeight,
++			static_cast<unsigned int>(uint64_t(inWidth) * outHeight / outWidth)) & ~1U;
++		if (cropWidth >= outWidth + 4 && cropHeight >= outHeight &&
++		    (cropWidth > outWidth + 4 || cropHeight > outHeight)) {
++			workingSize = Size(outWidth + 4, outHeight);
++			inputConfig_.stride = workingSize.width;
++			const unsigned int left = ((inWidth - cropWidth) / 2) & ~1U;
++			const unsigned int top = ((inHeight - cropHeight) / 2) & ~1U;
++			auto cellMap = [](unsigned int from, unsigned int to,
++					  unsigned int offset, auto &map) {
++				map.resize(to);
++				for (unsigned int i = 0; i < to; i += 2) {
++					const unsigned int cell = (uint64_t(i + 1) * (from / 2)) / to;
++					map[i] = offset + 2 * cell;
++					map[i + 1] = map[i] + 1;
++				}
++			};
++			cellMap(cropWidth, workingSize.width, left, scaledColumns_);
++			cellMap(cropHeight, workingSize.height, top, scaledRows_);
++			scaledBayer_.resize(size_t(workingSize.width) * workingSize.height);
++		}
++	}
++
++	window_.x = ((workingSize.width - outputCfg.size.width) / 2) &
+ 		    ~(inputConfig_.patternSize.width - 1);
+-	window_.y = ((inputCfg.size.height - outputCfg.size.height) / 2) &
++	window_.y = ((workingSize.height - outputCfg.size.height) / 2) &
+ 		    ~(inputConfig_.patternSize.height - 1);
+ 	window_.width = outputCfg.size.width;
+ 	window_.height = outputCfg.size.height;
+@@ -1070,6 +1106,23 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 		return;
+ 	}
+ 
++	const uint8_t *source = in.planes()[0].data();
++	if (!scaledBayer_.empty()) {
++		const size_t last = size_t(scaledRows_.back()) * sourceStride_ +
++				    scaledColumns_.back();
++		if (last >= in.planes()[0].size()) {
++			metadata.status = FrameMetadata::FrameError;
++			return;
++		}
++		uint8_t *dst = scaledBayer_.data();
++		for (unsigned int y : scaledRows_) {
++			const uint8_t *row = source + size_t(y) * sourceStride_;
++			for (unsigned int x : scaledColumns_)
++				*dst++ = row[x];
++		}
++		source = scaledBayer_.data();
++	}
++
+ 	stats_->startFrame(frame);
+ 
+ 	workPendingMutex_.lock();
+@@ -1079,7 +1132,7 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	for (auto &thread : threads_)
+ 		thread->invokeMethod(&DebayerCpuThread::process,
+ 				     ConnectionTypeQueued, frame,
+-				     in.planes()[0].data(), out.planes()[0].data());
++				     source, out.planes()[0].data());
+ 
+ 	{
+ 		MutexLocker locker(workPendingMutex_);
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index ae57089..1d17831 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -154,6 +154,11 @@ private:
+ 	debayerFn debayer2_;
+ 	debayerFn debayer3_;
+ 	Rectangle window_;
++	std::vector<unsigned int> scaledColumns_;
++	std::vector<unsigned int> scaledRows_;
++	std::vector<uint8_t> scaledBayer_;
++	unsigned int sourceStride_;
++
+ 	std::unique_ptr<SwStatsCpu> stats_;
+ 	unsigned int xShift_; /* Offset of 0/1 applied to window_.x */
+ 
+-- 
+2.54.1
+
+
+From 4fff793f4092e5a7d8d49ee352bf888e3984aa6a Mon Sep 17 00:00:00 2001
+From: 42fh <telefax-coeval-2m@icloud.com>
+Date: Wed, 2 Dec 2026 12:13:10 +0100
+Subject: [PATCH 4/8] libcamera: softisp: discard queued debayer calls when
+ stopping
+
+---
+ src/libcamera/software_isp/software_isp.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 627625b..ed6ff83 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -423,6 +423,9 @@ void SoftwareIsp::stop()
+ 		inputBufferReady.emit(buffer);
+ 	}
+ 	queuedInputBuffers_.clear();
++
++	/* A restarted worker must not process buffers released by this stop. */
++	ispWorkerThread_.removeMessages(debayer_.get());
+ }
+ 
+ /**
+-- 
+2.54.1
+
+
+From ed5d6d2134431a62369ec82860ca016df3161d9b Mon Sep 17 00:00:00 2001
+From: 42fh <telefax-coeval-2m@icloud.com>
+Date: Wed, 2 Dec 2026 12:20:31 +0100
+Subject: [PATCH 5/8] libcamera: simple: advertise native-aspect OV64B40
+ viewfinder modes
+
+Offer discrete 4:3 viewfinder sizes for the Rephone main sensor so
+format-enumerating clients can use its full field of view. Explicit
+stream-size requests continue through the existing validation path.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 22 +++++++++++++++++++---
+ 1 file changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 5b68ff6..d7c88a3 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1479,10 +1479,24 @@ SimplePipelineHandler::generateConfiguration(Camera *camera, std::span<const Str
+ 	std::map<PixelFormat, std::vector<SizeRange>> processedFormats;
+ 	std::map<PixelFormat, std::vector<SizeRange>> rawFormats;
+ 
++	/*
++	 * OV64B40 has a single 4:3 capture mode. Offer native-aspect
++	 * viewfinder sizes to clients that select from the advertised modes.
++	 * Explicit sizes remain available through configuration validation.
++	 */
++	const bool nativeAspect = data->swIsp_ && data->sensor_->model() == "ov64b40";
+ 	for (const SimpleCameraData::Configuration &cfg : data->configs_) {
+ 		rawFormats[cfg.captureFormat].push_back(cfg.captureSize);
+-		for (PixelFormat format : cfg.outputFormats)
+-			processedFormats[format].push_back(cfg.outputSizes);
++		for (PixelFormat format : cfg.outputFormats) {
++			auto &sizes = processedFormats[format];
++			if (!nativeAspect) {
++				sizes.push_back(cfg.outputSizes);
++				continue;
++			}
++			for (const Size &size : { Size(640, 480), Size(960, 720), Size(1440, 1080) })
++				if (cfg.outputSizes.contains(size))
++					sizes.emplace_back(size);
++		}
+ 	}
+ 
+ 	if (processedRequested && processedFormats.empty()) {
+@@ -1532,7 +1546,9 @@ SimplePipelineHandler::generateConfiguration(Camera *camera, std::span<const Str
+ 		const auto &formats = (role == StreamRole::Raw ? rawFormats : processedFormats);
+ 		StreamConfiguration cfg{ StreamFormats{ formats } };
+ 		cfg.pixelFormat = formats.begin()->first;
+-		cfg.size = formats.begin()->second[0].max;
++		cfg.size = nativeAspect && role != StreamRole::Raw
++				   ? formats.begin()->second.back().max
++				   : formats.begin()->second.front().max;
+ 
+ 		config->addConfiguration(cfg);
+ 	}
+-- 
+2.54.1
+
+
+From 84b6940220da1ee4162fb5c089ecd0e14a50bef6 Mon Sep 17 00:00:00 2001
+From: 42fh <telefax-coeval-2m@icloud.com>
+Date: Wed, 2 Dec 2026 14:32:56 +0100
+Subject: [PATCH 6/8] libcamera: softisp: tune OV64B40 black level and exposure
+ limit
+
+Use the measured raw pedestal and convert OV64B40 register gain to
+a linear multiplier. Allow a per-sensor exposure ceiling and use the
+vendor default of 4076 lines for this mode, where the good-screen
+Rephone maintained a normal pedestal. At 4094 lines the pedestal
+rose from about 16 to 104 with moderate gain.
+---
+ src/ipa/libipa/camera_sensor_helper.cpp | 13 +++++++++++++
+ src/ipa/softisp/algorithms/agc.cpp      | 15 ++++++++++++++-
+ src/ipa/softisp/algorithms/agc.h        |  3 +++
+ src/ipa/softisp/data/meson.build        |  1 +
+ src/ipa/softisp/data/ov64b40.yaml       | 12 ++++++++++++
+ 5 files changed, 43 insertions(+), 1 deletion(-)
+ create mode 100644 src/ipa/softisp/data/ov64b40.yaml
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index f8cb307..84971e0 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -862,6 +862,19 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov64a40", CameraSensorHelperOv64a40)
+ 
++class CameraSensorHelperOv64b40 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperOv64b40()
++	{
++		/* CAMSV's 8-bit Bayer output has a measured black pedestal of 16. */
++		blackLevel_ = 4096;
++		/* OV64B40 analogue gain register 0x100 represents unity gain. */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 256 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("ov64b40", CameraSensorHelperOv64b40)
++
+ class CameraSensorHelperOv8858 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/ipa/softisp/algorithms/agc.cpp b/src/ipa/softisp/algorithms/agc.cpp
+index ea234bc..5f01c67 100644
+--- a/src/ipa/softisp/algorithms/agc.cpp
++++ b/src/ipa/softisp/algorithms/agc.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "agc.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libipa/histogram.h>
+@@ -49,6 +51,10 @@ private:
+ 
+ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	exposureMax_ = tuningData["exposureMaxLines"].get<int32_t>();
++	if (exposureMax_ && *exposureMax_ < 1)
++		return -EINVAL;
++
+ 	return agc_.init(tuningData, context.camHelper.get(), {
+ 		.sensorInfo = context.sensorInfo,
+ 		.sensorControls = context.sensorControls,
+@@ -58,11 +64,18 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ 
+ int Agc::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+-	return agc_.configure(context.configuration.agc, context.activeState.agc, {
++	int ret = agc_.configure(context.configuration.agc, context.activeState.agc, {
+ 		.sensorInfo = context.sensorInfo,
+ 		.sensorControls = context.sensorControls,
+ 		.ctrlMap = context.ctrlMap,
+ 	});
++	if (ret || !exposureMax_)
++		return ret;
++
++	auto &limits = context.configuration.agc;
++	limits.maxExposureTime = std::clamp<utils::Duration>(*exposureMax_ * limits.lineDuration,
++					    limits.minExposureTime, limits.maxExposureTime);
++	return 0;
+ }
+ 
+ void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+diff --git a/src/ipa/softisp/algorithms/agc.h b/src/ipa/softisp/algorithms/agc.h
+index 10484cb..017231a 100644
+--- a/src/ipa/softisp/algorithms/agc.h
++++ b/src/ipa/softisp/algorithms/agc.h
+@@ -7,6 +7,8 @@
+ 
+ #pragma once
+ 
++#include <optional>
++
+ #include <libipa/agc.h>
+ 
+ #include "algorithm.h"
+@@ -34,6 +36,7 @@ public:
+ 		     ControlList &metadata) override;
+ 
+ private:
++	std::optional<int32_t> exposureMax_;
+ 	AgcAlgorithm agc_;
+ };
+ 
+diff --git a/src/ipa/softisp/data/meson.build b/src/ipa/softisp/data/meson.build
+index fd9aa0f..2e7c8f1 100644
+--- a/src/ipa/softisp/data/meson.build
++++ b/src/ipa/softisp/data/meson.build
+@@ -2,6 +2,7 @@
+ 
+ conf_files = files([
+     'uncalibrated.yaml',
++    'ov64b40.yaml',
+ ])
+ 
+ # The install_dir must match the name from the IPAModuleInfo
+diff --git a/src/ipa/softisp/data/ov64b40.yaml b/src/ipa/softisp/data/ov64b40.yaml
+new file mode 100644
+index 0000000..ae797c9
+--- /dev/null
++++ b/src/ipa/softisp/data/ov64b40.yaml
+@@ -0,0 +1,12 @@
++# SPDX-License-Identifier: CC0-1.0
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++  - Awb:
++  - Adjust:
++  - Agc:
++      # Preserve the vendor mode's 4076-line integration margin.
++      exposureMaxLines: 4076
++...
+-- 
+2.54.1
+
+
+From 315f13c7a70d6dfb362bf76b5b2b1f0b9b6bbbc7 Mon Sep 17 00:00:00 2001
+From: 42fh <telefax-coeval-2m@icloud.com>
+Date: Wed, 2 Dec 2026 15:41:37 +0100
+Subject: [PATCH 7/8] libcamera: softisp: support per-sensor white balance bias
+ and default gamma
+
+---
+ src/ipa/softisp/algorithms/adjust.cpp | 9 ++++++---
+ src/ipa/softisp/algorithms/adjust.h   | 1 +
+ src/ipa/softisp/algorithms/awb.cpp    | 8 ++++++++
+ src/ipa/softisp/algorithms/awb.h      | 3 +++
+ src/ipa/softisp/data/ov64b40.yaml     | 3 +++
+ 5 files changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/src/ipa/softisp/algorithms/adjust.cpp b/src/ipa/softisp/algorithms/adjust.cpp
+index 56e2cf0..2f9c8ac 100644
+--- a/src/ipa/softisp/algorithms/adjust.cpp
++++ b/src/ipa/softisp/algorithms/adjust.cpp
+@@ -24,10 +24,13 @@ constexpr float kDefaultSaturation = 1.0f;
+ 
+ LOG_DEFINE_CATEGORY(IPASoftIspAdjust)
+ 
+-int Adjust::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
++int Adjust::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	defaultGamma_ = tuningData["defaultGamma"].get<float>(kDefaultGamma);
++	if (!(defaultGamma_ >= 0.1f && defaultGamma_ <= 10.0f))
++		return -EINVAL;
+ 	context.ctrlMap[&controls::Gamma] =
+-		ControlInfo(0.1f, 10.0f, kDefaultGamma);
++		ControlInfo(0.1f, 10.0f, defaultGamma_);
+ 	context.ctrlMap[&controls::Contrast] =
+ 		ControlInfo(0.0f, 2.0f, kDefaultContrast);
+ 	if (context.ccmEnabled)
+@@ -39,7 +42,7 @@ int Adjust::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningDa
+ int Adjust::configure(IPAContext &context,
+ 		      [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+-	context.activeState.knobs.gamma = kDefaultGamma;
++	context.activeState.knobs.gamma = defaultGamma_;
+ 	context.activeState.knobs.contrast = std::optional<float>();
+ 	context.activeState.knobs.saturation = std::optional<float>();
+ 
+diff --git a/src/ipa/softisp/algorithms/adjust.h b/src/ipa/softisp/algorithms/adjust.h
+index 1acf7cd..f41df93 100644
+--- a/src/ipa/softisp/algorithms/adjust.h
++++ b/src/ipa/softisp/algorithms/adjust.h
+@@ -42,6 +42,7 @@ public:
+ 		     ControlList &metadata) override;
+ 
+ private:
++	float defaultGamma_ = kDefaultGamma;
+ 	void applySaturation(Matrix<float, 3, 3> &ccm, float saturation);
+ };
+ 
+diff --git a/src/ipa/softisp/algorithms/awb.cpp b/src/ipa/softisp/algorithms/awb.cpp
+index fb9bcb0..0ed677b 100644
+--- a/src/ipa/softisp/algorithms/awb.cpp
++++ b/src/ipa/softisp/algorithms/awb.cpp
+@@ -75,6 +75,12 @@ private:
+  */
+ int Awb::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	redBias_ = tuningData["redBias"].get<double>(1.0);
++	blueBias_ = tuningData["blueBias"].get<double>(1.0);
++	if (!(redBias_ > 0.0 && redBias_ <= 4.0 &&
++	      blueBias_ > 0.0 && blueBias_ <= 4.0))
++		return -EINVAL;
++
+ 	return awbAlgo_.init(tuningData, context.ctrlMap);
+ }
+ 
+@@ -108,6 +114,8 @@ void Awb::prepare(IPAContext &context,
+ {
+ 	awbAlgo_.prepare(context.activeState.awb, frameContext.awb);
+ 
++	if (frameContext.awb.autoEnabled)
++		frameContext.awb.gains = frameContext.awb.gains * RGB<double>{ { redBias_, 1.0, blueBias_ } };
+ 	params->gains = frameContext.awb.gains;
+ }
+ 
+diff --git a/src/ipa/softisp/algorithms/awb.h b/src/ipa/softisp/algorithms/awb.h
+index c92bdbf..aaf3211 100644
+--- a/src/ipa/softisp/algorithms/awb.h
++++ b/src/ipa/softisp/algorithms/awb.h
+@@ -48,6 +48,9 @@ public:
+ 		     ControlList &metadata) override;
+ 
+ private:
++	double redBias_ = 1.0;
++	double blueBias_ = 1.0;
++
+ 	SoftIspAwbStats calculateRgbMeans(IPAContext &context,
+ 					  const SwIspStats *stats) const;
+ 
+diff --git a/src/ipa/softisp/data/ov64b40.yaml b/src/ipa/softisp/data/ov64b40.yaml
+index ae797c9..365ea4a 100644
+--- a/src/ipa/softisp/data/ov64b40.yaml
++++ b/src/ipa/softisp/data/ov64b40.yaml
+@@ -5,7 +5,10 @@ version: 1
+ algorithms:
+   - BlackLevel:
+   - Awb:
++      redBias: 1.12
++      blueBias: 0.92
+   - Adjust:
++      defaultGamma: 1.8
+   - Agc:
+       # Preserve the vendor mode's 4076-line integration margin.
+       exposureMaxLines: 4076
+-- 
+2.54.1
+
+
+From c23a9efc6d03b52fd018916b75925aa9d1421f24 Mon Sep 17 00:00:00 2001
+From: 42fh <telefax-coeval-2m@icloud.com>
+Date: Wed, 2 Dec 2026 19:30:02 +0100
+Subject: [PATCH 8/8] libcamera: simple: advertise the native OV16A1Q still
+ size
+
+---
+ src/libcamera/pipeline/simple/simple.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index d7c88a3..3cca890 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1536,6 +1536,20 @@ SimplePipelineHandler::generateConfiguration(Camera *camera, std::span<const Str
+ 	setUpFormatSizes(processedFormats);
+ 	setUpFormatSizes(rawFormats);
+ 
++	/* Keep the mode explicit for clients that enumerate discrete sizes. */
++	if (data->swIsp_ && data->sensor_->model() == "ov16a1q") {
++		const StreamFormats formats{ processedFormats };
++		for (auto &[format, sizes] : processedFormats) {
++			const Size maximum = sizes.back().max;
++			sizes.clear();
++			for (const Size &size : formats.sizes(format))
++				if (size != maximum)
++					sizes.emplace_back(size);
++			sizes.emplace_back(maximum);
++		}
++	}
++
++
+ 	/*
+ 	 * Create the stream configurations. Take the first entry in the formats
+ 	 * map as the default, for lack of a better option.
+-- 
+2.54.1
+
