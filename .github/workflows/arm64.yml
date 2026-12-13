@@ -1,0 +1,71 @@
+name: Arm64 packages
+
+on:
+  push:
+    branches: [experimental]
+    paths:
+      - '.github/workflows/arm64.yml'
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'packages/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    environment: cachix
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [camera, telephony]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
+        with:
+          extra_nix_config: |
+            max-jobs = 1
+            cores = 2
+      - name: Build package outputs
+        env:
+          GROUP: ${{ matrix.group }}
+          CACHE: ${{ vars.CACHIX_CACHE_NAME }}
+          PUBLIC_KEY: ${{ vars.CACHIX_PUBLIC_KEY }}
+        shell: bash
+        run: |
+          test "$(uname -m)" = aarch64
+          if [[ -n "$CACHE" || -n "$PUBLIC_KEY" ]]; then
+            [[ "$CACHE" =~ ^[a-z0-9][a-z0-9-]*$ ]]
+            [[ "$PUBLIC_KEY" =~ ^[A-Za-z0-9.-]+:[A-Za-z0-9+/]{43}=$ ]]
+            export NIX_CONFIG="extra-substituters = https://$CACHE.cachix.org
+          extra-trusted-public-keys = $PUBLIC_KEY"
+          fi
+          case "$GROUP" in
+            camera) targets=(libcamera snapshot spa-libcamera) ;;
+            telephony) targets=(calls phosh phosh-mobile-settings chatty callaudiod) ;;
+            *) exit 1 ;;
+          esac
+          args=()
+          for target in "${targets[@]}"; do
+            args+=(".#packages.aarch64-linux.$target^*")
+          done
+          nix build --no-write-lock-file --no-link --print-out-paths -L "${args[@]}" \
+            | tee "$RUNNER_TEMP/outputs"
+          test -s "$RUNNER_TEMP/outputs"
+          df -h /nix/store
+          if [[ -n "$CACHE" ]]; then
+            nix build --no-write-lock-file --inputs-from . nixpkgs#cachix --out-link "$RUNNER_TEMP/client"
+          fi
+      - name: Push selected outputs to Cachix
+        if: vars.CACHIX_CACHE_NAME != ''
+        env:
+          CACHE: ${{ vars.CACHIX_CACHE_NAME }}
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        shell: bash
+        run: |
+          : "${CACHIX_AUTH_TOKEN:?Set the Cachix cache write token in the cachix environment}"
+          "$RUNNER_TEMP/client/bin/cachix" push "$CACHE" < "$RUNNER_TEMP/outputs"
