@@ -36,6 +36,11 @@ in {
         cameraGst = lib.mkOption { type = lib.types.package; description = "GStreamer launcher for the camera build."; };
         spaPlugins = lib.mkOption { type = lib.types.path; description = "PipeWire SPA plugin directory."; };
         snapshot = lib.mkOption { type = lib.types.package; description = "Rephone Snapshot build."; };
+        fmDriver = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = "MT6631 V4L2 module matching the FM-capable WMT and audio bundle.";
+        };
         nfcReader = lib.mkOption { type = lib.types.package; description = "Rephone NFC reader."; };
       };
     });
@@ -54,6 +59,22 @@ in {
       security.rtkit.enable = true;
       environment.systemPackages = [ pkgs.alsa-utils pkgs.bluez pkgs.iw pkgs.iputils ];
     }
+    (lib.mkIf (bundle != null && bundle.fmDriver != null) {
+      environment.systemPackages = [ (import ./fm/app.nix { inherit pkgs; }) ];
+      boot.blacklistedKernelModules = [ "snd_soc_mt6768_afe" "mt6768_mt6358" ];
+      services.udev.extraRules = ''
+        SUBSYSTEM=="video4linux", KERNEL=="radio[0-9]*", ATTR{name}=="MT6631 FM", TAG+="uaccess"
+      '';
+      systemd.services.rephone-fm = lib.recursiveUpdate mediaService {
+        description = "Rephone FM receiver";
+        requires = [ "rephone-radio.service" "rephone-audio.service" ];
+        after = [ "rephone-radio.service" "rephone-audio.service" ];
+        serviceConfig = {
+          ExecStart = "${pkgs.kmod}/bin/insmod ${toString bundle.fmDriver}";
+          ExecStop = "${pkgs.kmod}/bin/rmmod rephone_fm";
+        };
+      };
+    })
     (lib.mkIf (bundle != null) {
       environment.systemPackages = [ bundle.libcamera bundle.cameraGst bundle.snapshot bundle.nfcReader pkgs.neard ];
       environment.sessionVariables.ALSA_CONFIG_UCM2 = "${bundle.mediaPayload}/ucm2";

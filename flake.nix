@@ -26,6 +26,7 @@
     };
     nixosConfigurations = { inherit minimal experimental; };
     packages.aarch64-linux = {
+      fm-radio = import ./modules/fm/app.nix { pkgs = nixpkgs.legacyPackages.aarch64-linux; };
       minimal = minimal.config.system.build.toplevel;
       experimental = experimental.config.system.build.toplevel;
     };
