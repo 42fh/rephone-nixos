@@ -22,7 +22,7 @@ let
     requires = [ "rephone-media-prepare.service" ];
   };
 in {
-  imports = [ ./phosh.nix ];
+  imports = [ ./phosh.nix ./cellular.nix ];
 
   options.rephone.experimental.bundle = lib.mkOption {
     default = null;
@@ -36,6 +36,22 @@ in {
         cameraGst = lib.mkOption { type = lib.types.package; description = "GStreamer launcher for the camera build."; };
         spaPlugins = lib.mkOption { type = lib.types.path; description = "PipeWire SPA plugin directory."; };
         snapshot = lib.mkOption { type = lib.types.package; description = "Rephone Snapshot build."; };
+        md1 = lib.mkOption {
+          default = null;
+          description = "Optional enrolled MD1 WWAN transport for dual SIM.";
+          type = lib.types.nullOr (lib.types.submodule {
+            options = {
+              driver = lib.mkOption { type = lib.types.path; description = "Matched wwan.ko and rephone_md1.ko directory."; };
+              helpers = lib.mkOption { type = lib.types.package; description = "Enrolled md1-fs and read_staged_payload tools."; };
+              launcher = lib.mkOption { type = lib.types.path; description = "Verified MD1 transport startup executable."; };
+              lteProfile = lib.mkOption {
+                type = lib.types.nullOr (lib.types.strMatching "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}");
+                default = null;
+                description = "Local NetworkManager UUID for the enrolled slot 1 RedteaGO roaming recipe.";
+              };
+            };
+          });
+        };
         fmDriver = lib.mkOption {
           type = lib.types.nullOr lib.types.path;
           default = null;

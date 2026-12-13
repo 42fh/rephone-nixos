@@ -8,6 +8,9 @@ on:
       - 'flake.nix'
       - 'flake.lock'
       - 'packages/**'
+      - 'modules/cellular.nix'
+      - 'modules/experimental.nix'
+      - 'tools/check-cellular.nix'
 
 permissions:
   contents: read
@@ -30,6 +33,9 @@ jobs:
           extra_nix_config: |
             max-jobs = 1
             cores = 2
+      - name: Check experimental modem service wiring
+        if: matrix.group == 'telephony'
+        run: nix eval --impure --raw --file tools/check-cellular.nix
       - name: Build package outputs
         env:
           GROUP: ${{ matrix.group }}
@@ -46,7 +52,7 @@ jobs:
           fi
           case "$GROUP" in
             camera) targets=(libcamera snapshot spa-libcamera) ;;
-            telephony) targets=(calls phosh phosh-mobile-settings chatty callaudiod) ;;
+            telephony) targets=(cellular calls phosh phosh-mobile-settings chatty callaudiod) ;;
             *) exit 1 ;;
           esac
           args=()

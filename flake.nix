@@ -31,6 +31,7 @@
       inherit nixpkgs;
       system = "aarch64-linux";
     }) // {
+      cellular = import ./packages/cellular { pkgs = nixpkgs.legacyPackages.aarch64-linux; };
       fm-radio = import ./modules/fm/app.nix { pkgs = nixpkgs.legacyPackages.aarch64-linux; };
       minimal = minimal.config.system.build.toplevel;
       experimental = experimental.config.system.build.toplevel;
