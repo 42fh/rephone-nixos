@@ -58,7 +58,9 @@ jobs:
           test -s "$RUNNER_TEMP/outputs"
           df -h /nix/store
           if [[ -n "$CACHE" ]]; then
-            nix build --no-write-lock-file --inputs-from . nixpkgs#cachix --out-link "$RUNNER_TEMP/client"
+            client=$(nix build --no-write-lock-file --inputs-from . --no-link --print-out-paths nixpkgs#cachix)
+            "$client/bin/cachix" --version
+            echo "$client/bin" >> "$GITHUB_PATH"
           fi
       - name: Push selected outputs to Cachix
         if: vars.CACHIX_CACHE_NAME != ''
@@ -68,4 +70,4 @@ jobs:
         shell: bash
         run: |
           : "${CACHIX_AUTH_TOKEN:?Set the Cachix cache write token in the cachix environment}"
-          "$RUNNER_TEMP/client/bin/cachix" push "$CACHE" < "$RUNNER_TEMP/outputs"
+          cachix push "$CACHE" < "$RUNNER_TEMP/outputs"
